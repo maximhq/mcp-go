@@ -155,6 +155,9 @@ func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCReq
 	}
 	requestBytes = append(requestBytes, '\n')
 
+	// The caller's context may descend from an HTTP request served by another server.
+	ctx = server.WithoutRequestHeaders(ctx)
+
 	// Add session to context if available
 	if c.session != nil {
 		ctx = c.server.WithContext(ctx, c.session)
@@ -180,6 +183,7 @@ func (c *InProcessTransport) SendNotification(ctx context.Context, notification 
 		return fmt.Errorf("failed to marshal notification: %w", err)
 	}
 	notificationBytes = append(notificationBytes, '\n')
+	ctx = server.WithoutRequestHeaders(ctx)
 	if c.session != nil {
 		ctx = c.server.WithContext(ctx, c.session)
 	}
