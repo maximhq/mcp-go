@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -52,6 +53,7 @@ type Stdio struct {
 	done             chan struct{}
 	closeOnce        sync.Once
 	closeCleanupOnce sync.Once
+	processReaped    atomic.Bool
 	onNotification   func(mcp.JSONRPCNotification)
 	notifyMu         sync.RWMutex
 	onRequest        RequestHandler
@@ -422,6 +424,12 @@ func (c *Stdio) closeDone() {
 	c.closeOnce.Do(func() { close(c.done) })
 }
 
+// ProcessReaped reports whether Cmd.Wait has confirmed the subprocess exited.
+// False includes a transport that never started a process. After Close times out,
+// this can become true asynchronously when Wait completes. The exit status need
+// not be successful; callers should use Close for shutdown diagnostics.
+func (c *Stdio) ProcessReaped() bool { return c.processReaped.Load() }
+
 // Close shuts down the stdio client, closing the stdin pipe and waiting for the subprocess to exit.
 // Returns an error if there are issues closing stdin or waiting for the subprocess to terminate.
 // Safe to call multiple times and concurrently with readResponses calling closeDone().
@@ -455,7 +463,11 @@ func (c *Stdio) Close() error {
 		if c.cmd != nil {
 			waitErrCh := make(chan error, 1)
 			go func() {
-				waitErrCh <- c.cmd.Wait()
+				err := c.cmd.Wait()
+				// Only the waiter accesses ProcessState. A nonzero exit still
+				// yields a state; an OS wait failure need not yield one.
+				c.processReaped.Store(c.cmd.ProcessState != nil)
+				waitErrCh <- err
 			}()
 
 			if err, done := waitForProcessExit(waitErrCh, gracefulShutdownTimeout); done {
