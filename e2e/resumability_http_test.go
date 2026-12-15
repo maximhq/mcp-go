@@ -487,6 +487,39 @@ func TestResumability_InterruptedRequestCaptured(t *testing.T) {
 	requireEOF(t, br2)
 }
 
+// A client can resume while its request is still executing and its POST is
+// still open. The resumed connection takes the stream over and carries the
+// rest of the request live, and it closes once the response has been
+// delivered, just as it does when the response is replayed.
+func TestResumability_ResumeDuringRequestClosesAfterResponse(t *testing.T) {
+	store := newRecordingStore()
+	_, ts, cmds := startServer(t, store)
+	sid := initSession(t, ts)
+
+	respCh, _ := startToolCall(t, ts, sid, 42)
+	cmds <- "p1"
+	postResp := waitResponse(t, respCh)
+	evP1 := requireEvent(t, bufio.NewReader(postResp.Body))
+	require.NotEmpty(t, evP1.id)
+
+	resp2, _ := openGET(t, ts, sid, evP1.id)
+	br2 := bufio.NewReader(resp2.Body)
+
+	// Seeing p2 here means the resumed connection is attached, so the
+	// response below has to arrive live rather than through a replay.
+	cmds <- "p2"
+	evP2 := requireEvent(t, br2)
+	assert.Equal(t, "p2", notificationData(t, evP2.data))
+
+	cmds <- "return"
+	evR := requireEvent(t, br2)
+	id, text := toolResponse(t, evR.data)
+	assert.Equal(t, 42, id)
+	assert.Equal(t, "done", text)
+
+	requireEOF(t, br2)
+}
+
 // Replay never mixes streams: resuming from an event of one request stream
 // redelivers only that stream's messages, and ids are unique across all of a
 // session's streams.
@@ -698,7 +731,8 @@ func TestResumability_PlainJSONNotRecorded(t *testing.T) {
 }
 
 // A reconnect for a stream supersedes an earlier connection still attached to
-// it: the old connection is closed and delivery continues on the new one.
+// it, whether it resumes with Last-Event-ID or opens a new GET without one:
+// the old connection is closed and delivery continues on the new one.
 func TestResumability_ReconnectSupersedes(t *testing.T) {
 	store := newRecordingStore()
 	mcpServer, ts, _ := startServer(t, store)
@@ -721,6 +755,15 @@ func TestResumability_ReconnectSupersedes(t *testing.T) {
 	sendNotification(t, mcpServer, sid, "n2")
 	ev2 := requireEvent(t, br2)
 	assert.Equal(t, "n2", notificationData(t, ev2.data))
+
+	// A new GET without Last-Event-ID takes the listening stream over too.
+	resp3, _ := openGET(t, ts, sid, "")
+	br3 := bufio.NewReader(resp3.Body)
+	requireEOF(t, br2)
+
+	sendNotification(t, mcpServer, sid, "n3")
+	ev3 := requireEvent(t, br3)
+	assert.Equal(t, "n3", notificationData(t, ev3.data))
 }
 
 // ---------------------------------------------------------------------------
