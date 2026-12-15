@@ -28,6 +28,12 @@ var ErrNoToken = errors.New("no token available")
 // ErrAuthorizationServerChanged indicates that credentials or tokens belong to another issuer.
 var ErrAuthorizationServerChanged = errors.New("authorization server changed")
 
+// errRefreshedTokenNotSaved marks a refresh that the authorization server
+// accepted but whose new token could not be saved. With refresh token
+// rotation the stored refresh token is spent by then, so the stored access
+// token must not be used in place of the new one.
+var errRefreshedTokenNotSaved = errors.New("failed to save token")
+
 // OAuthConfig holds the OAuth configuration for the client
 type OAuthConfig struct {
 	// ClientID is the OAuth client ID
@@ -72,7 +78,10 @@ type OAuthConfig struct {
 	// a mismatched issuer.
 	SkipIssuerMetadataValidation bool
 	// HTTPClient is an optional HTTP client to use for requests.
-	// If nil, a default HTTP client with a 30 second timeout will be used.
+	// If nil, a default HTTP client with a 30 second timeout is used. It
+	// follows token, refresh and registration requests only to the same
+	// scheme, host and port, and never redirects metadata discovery from
+	// https to http.
 	HTTPClient *http.Client
 }
 
@@ -123,6 +132,88 @@ func (t *Token) IsExpired() bool {
 		return false
 	}
 	return time.Now().After(t.ExpiresAt)
+}
+
+// tokenExpiryDelta is how long before its expiry a token is refreshed, so that
+// it does not expire on its way to the server, or on a server whose clock is
+// slightly ahead. golang.org/x/oauth2 uses the same margin.
+const tokenExpiryDelta = 10 * time.Second
+
+// needsRefresh reports whether the token should not be used as it is: it has
+// expired, or it can be refreshed and expires within its expiryDelta. A token
+// that cannot be refreshed is used until it expires, since the alternative is
+// a new authorization.
+func (t *Token) needsRefresh() bool {
+	if t.IsExpired() {
+		return true
+	}
+	return t.RefreshToken != "" && !t.ExpiresAt.IsZero() &&
+		!time.Now().Add(t.expiryDelta()).Before(t.ExpiresAt)
+}
+
+// expiryDelta is tokenExpiryDelta, capped at half the token's lifetime, so
+// that a token issued for tokenExpiryDelta or less is not refreshed again as
+// soon as it is issued.
+func (t *Token) expiryDelta() time.Duration {
+	if lifetime := time.Duration(t.ExpiresIn) * time.Second; lifetime > 0 && lifetime/2 < tokenExpiryDelta {
+		return lifetime / 2
+	}
+	return tokenExpiryDelta
+}
+
+// tokenResponse is a token endpoint response as it arrives on the wire
+// (RFC 6749 §5.1). It is kept apart from Token, whose expires_at is the
+// stored form: some servers add a non-standard expires_at of their own, as
+// Unix seconds, which must not fail the exchange.
+type tokenResponse struct {
+	AccessToken  string          `json:"access_token"`
+	TokenType    string          `json:"token_type"`
+	RefreshToken string          `json:"refresh_token,omitempty"`
+	ExpiresIn    int64           `json:"expires_in,omitempty"`
+	Scope        string          `json:"scope,omitempty"`
+	ExpiresAt    json.RawMessage `json:"expires_at,omitempty"`
+}
+
+// decodeTokenResponse decodes a token endpoint response and sets the
+// token's expiry. expires_in decides it; failing that, a server's own
+// expires_at, as Unix seconds or an RFC 3339 string, is used when it can be
+// read and ignored when it can't.
+func decodeTokenResponse(body []byte) (*Token, error) {
+	var resp tokenResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to decode token response: %w", err)
+	}
+	token := &Token{
+		AccessToken:  resp.AccessToken,
+		TokenType:    resp.TokenType,
+		RefreshToken: resp.RefreshToken,
+		ExpiresIn:    resp.ExpiresIn,
+		Scope:        resp.Scope,
+	}
+	if resp.ExpiresIn > 0 {
+		token.ExpiresAt = time.Now().Add(time.Duration(resp.ExpiresIn) * time.Second)
+	} else {
+		token.ExpiresAt = parseExpiresAt(resp.ExpiresAt)
+		// Record the lifetime the token was issued with, rounded up to a
+		// second, which expiryDelta caps the refresh margin with.
+		if lifetime := time.Until(token.ExpiresAt); !token.ExpiresAt.IsZero() && lifetime > 0 {
+			token.ExpiresIn = int64((lifetime + time.Second - 1) / time.Second)
+		}
+	}
+	return token, nil
+}
+
+// parseExpiresAt reads a server's expires_at, or returns the zero time.
+func parseExpiresAt(raw json.RawMessage) time.Time {
+	var seconds int64
+	if err := json.Unmarshal(raw, &seconds); err == nil && seconds > 0 {
+		return time.Unix(seconds, 0)
+	}
+	var at time.Time
+	if err := json.Unmarshal(raw, &at); err == nil {
+		return at
+	}
+	return time.Time{}
 }
 
 // MemoryTokenStore is a simple in-memory token store
@@ -296,7 +387,7 @@ func NewOAuthHandler(config OAuthConfig) *OAuthHandler {
 		config.TokenStore = NewMemoryTokenStore()
 	}
 	if config.HTTPClient == nil {
-		config.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+		config.HTTPClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: oauthRedirectPolicy}
 	}
 
 	return &OAuthHandler{
@@ -334,7 +425,7 @@ func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 	if err != nil && !errors.Is(err, ErrNoToken) {
 		return nil, err
 	}
-	if err == nil && !token.IsExpired() && token.AccessToken != "" {
+	if err == nil && !token.needsRefresh() && token.AccessToken != "" {
 		if err := h.checkKnownTokenIssuer(token); err != nil {
 			return nil, err
 		}
@@ -359,6 +450,21 @@ func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 		// If refresh fails, continue to authorization flow
 		if errors.Is(refresh.err, ErrAuthorizationServerChanged) || errors.Is(refresh.err, ErrOAuthAuthorizationRequired) {
 			return nil, refresh.err
+		}
+		// A token refreshed shortly before it expires is still valid. Use it
+		// if the refresh failed without the server refusing it, for example
+		// on a network error or a 5xx, rather than ask for an authorization.
+		// A refresh whose new token could not be saved is not a failed
+		// refresh: report the save error rather than hide it.
+		if errors.Is(refresh.err, errRefreshedTokenNotSaved) {
+			return nil, refresh.err
+		}
+		var oauthErr OAuthError
+		if !token.IsExpired() && token.AccessToken != "" && !errors.As(refresh.err, &oauthErr) {
+			if err := h.checkKnownTokenIssuer(token); err != nil {
+				return nil, err
+			}
+			return token, nil
 		}
 		return nil, ErrOAuthAuthorizationRequired
 	}
@@ -402,7 +508,7 @@ func (h *OAuthHandler) refreshStoredToken(ctx context.Context) (*Token, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !token.IsExpired() && token.AccessToken != "" {
+	if !token.needsRefresh() && token.AccessToken != "" {
 		if err := h.checkKnownTokenIssuer(token); err != nil {
 			return nil, err
 		}
@@ -473,14 +579,9 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 		return nil, fmt.Errorf("refresh token request failed: %w", oauthErr)
 	}
 
-	var tokenResp Token
-	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to decode token response: %w", err)
-	}
-
-	// Set expiration time
-	if tokenResp.ExpiresIn > 0 {
-		tokenResp.ExpiresAt = time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
+	tokenResp, err := decodeTokenResponse(body)
+	if err != nil {
+		return nil, err
 	}
 
 	// If no new refresh token is provided, keep the old one
@@ -489,11 +590,11 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 	}
 
 	// Save the token
-	if err := h.saveBoundToken(ctx, metadata, credentials, &tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to save token: %w", err)
+	if err := h.saveBoundToken(ctx, metadata, credentials, tokenResp); err != nil {
+		return nil, fmt.Errorf("%w: %w", errRefreshedTokenNotSaved, err)
 	}
 
-	return &tokenResp, nil
+	return tokenResp, nil
 }
 
 // RefreshToken refreshes a token with matching stored provenance. An unknown raw
@@ -1588,18 +1689,13 @@ func (h *OAuthHandler) processAuthorizationResponse(ctx context.Context, code, s
 		return fmt.Errorf("token request failed: %w", oauthErr)
 	}
 
-	var tokenResp Token
-	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return fmt.Errorf("failed to decode token response: %w", err)
-	}
-
-	// Set expiration time
-	if tokenResp.ExpiresIn > 0 {
-		tokenResp.ExpiresAt = time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
+	tokenResp, err := decodeTokenResponse(body)
+	if err != nil {
+		return err
 	}
 
 	// Save the token
-	if err := h.saveBoundToken(ctx, metadata, credentials, &tokenResp); err != nil {
+	if err := h.saveBoundToken(ctx, metadata, credentials, tokenResp); err != nil {
 		return fmt.Errorf("failed to save token: %w", err)
 	}
 

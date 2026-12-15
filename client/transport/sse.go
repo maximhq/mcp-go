@@ -103,6 +103,10 @@ func WithHeaderFunc(headerFunc HTTPHeaderFunc) ClientOption {
 }
 
 // WithHTTPClient sets a custom HTTP client for the SSE transport.
+//
+// The default client follows a redirect only to the same scheme, host and
+// port, so configured headers and OAuth tokens are not sent elsewhere. A
+// custom client's CheckRedirect policy is used as it is.
 func WithHTTPClient(httpClient *http.Client) ClientOption {
 	return func(sc *SSE) {
 		sc.httpClient = httpClient
@@ -157,7 +161,7 @@ func NewSSE(baseURL string, options ...ClientOption) (*SSE, error) {
 
 	smc := &SSE{
 		baseURL:         parsedURL,
-		httpClient:      &http.Client{},
+		httpClient:      newDefaultHTTPClient(),
 		responses:       make(map[string]chan *JSONRPCResponse),
 		headers:         make(map[string]string),
 		logger:          slog.Default(),
@@ -382,6 +386,7 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 
 	br := bufio.NewReader(reader)
 	var event, data string
+	var hasData bool
 
 	// end handles the stream ending with err.
 	end := func(err error) {
@@ -392,9 +397,10 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 			return
 		}
 		if err == io.EOF {
-			// Process any pending event before exit
+			// Process any non-empty pending event before exit (preserving
+			// existing EOF behavior without dispatching unterminated empty data:).
 			if data != "" {
-				// If no event type is specified, use empty string (default event type)
+				// If no event type is specified, use "message" (default event type)
 				if event == "" {
 					event = "message"
 				}
@@ -425,13 +431,14 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			// Empty line means end of event
-			if data != "" {
-				// If no event type is specified, use empty string (default event type)
+			if hasData {
+				// If no event type is specified, use "message" (default event type)
 				if event == "" {
 					event = "message"
 				}
 				c.handleSSEEvent(event, data, endpointChan, endpointOnce)
 				data = ""
+				hasData = false
 			}
 			// The event type resets on every dispatch, even one with no
 			// data, so it cannot leak into the next event.
@@ -439,10 +446,13 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 			continue
 		}
 
-		if after, ok := strings.CutPrefix(line, "event:"); ok {
-			event = strings.TrimSpace(after)
-		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
-			data = appendSSEData(data, after)
+		field, value, _ := strings.Cut(line, ":")
+		switch field {
+		case "event":
+			event = strings.TrimPrefix(value, " ")
+		case "data":
+			data = appendSSEData(data, value, hasData)
+			hasData = true
 			if c.maxMessageBytes > 0 && int64(len(data)) > c.maxMessageBytes {
 				end(ErrMessageTooLarge)
 				return
@@ -454,16 +464,16 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 // appendSSEData joins the value of an SSE "data:" field onto any data already
 // accumulated for the current event. Per the Server-Sent Events specification,
 // a single event may carry multiple "data:" lines and they must be
-// concatenated with a newline. The previous implementation overwrote the
-// buffer on every line, silently truncating multi-line payloads to their final
-// line and corrupting JSON-RPC messages that span more than one data line.
+// concatenated with a newline, including when earlier "data:" lines in the
+// same event carried an empty value (hasData reports whether a "data:" field
+// has already been seen for the current event).
 //
 // Only a single optional leading space after "data:" is removed, as the spec
 // requires; any other leading or trailing whitespace in the value is
 // significant and preserved.
-func appendSSEData(existing, line string) string {
+func appendSSEData(existing, line string, hasData bool) string {
 	value := strings.TrimPrefix(line, " ")
-	if existing == "" {
+	if !hasData {
 		return value
 	}
 	return existing + "\n" + value
@@ -474,12 +484,18 @@ func appendSSEData(existing, line string) string {
 func (c *SSE) handleSSEEvent(event, data string, endpointChan chan struct{}, endpointOnce *sync.Once) {
 	switch event {
 	case "endpoint":
+		if data == "" {
+			c.logger.Error("Endpoint event has no URI")
+			return
+		}
 		endpoint, err := c.baseURL.Parse(data)
 		if err != nil {
 			c.logger.Error("Error parsing endpoint URL", "err", err)
 			return
 		}
-		if endpoint.Host != c.baseURL.Host {
+		// Scheme and port must match too: an https connection must not
+		// post headers and bodies to an http endpoint on the same host.
+		if !sameOrigin(endpoint, c.baseURL) {
 			c.logger.Error("Endpoint origin does not match connection origin")
 			return
 		}
@@ -510,10 +526,11 @@ func (c *SSE) handleSSEEvent(event, data string, endpointChan chan struct{}, end
 				return
 			}
 			c.notifyMu.RLock()
-			if c.onNotification != nil {
-				c.onNotification(notification)
-			}
+			handler := c.onNotification
 			c.notifyMu.RUnlock()
+			if handler != nil {
+				handler(notification)
+			}
 			return
 		}
 
@@ -541,6 +558,7 @@ func (c *SSE) handleSSEEvent(event, data string, endpointChan chan struct{}, end
 }
 
 // SetNotificationHandler sets the handler for incoming JSON-RPC notifications.
+// A handler may replace or remove itself; the change applies to subsequent notifications.
 func (c *SSE) SetNotificationHandler(handler func(notification mcp.JSONRPCNotification)) {
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()
@@ -556,15 +574,19 @@ func (c *SSE) SetConnectionLostHandler(handler func(error)) {
 
 // SendRequest sends a JSON-RPC request to the server and waits for a response.
 // Returns the raw JSON response message or an error if the request fails.
+// After Close has run, SendRequest returns ErrTransportClosed, including when
+// Close ran before Start.
 func (c *SSE) SendRequest(
 	ctx context.Context,
 	request JSONRPCRequest,
 ) (*JSONRPCResponse, error) {
+	// Reject sends after Close before the not-started check so a closed
+	// transport reports ErrTransportClosed instead of "transport not started yet".
+	if c.closed.Load() {
+		return nil, ErrTransportClosed
+	}
 	if !c.started.Load() {
 		return nil, fmt.Errorf("transport not started yet")
-	}
-	if c.closed.Load() {
-		return nil, fmt.Errorf("transport has been closed")
 	}
 
 	c.mu.RLock()
@@ -777,6 +799,9 @@ func (c *SSE) SetProtocolVersion(version string) {
 
 // SendNotification sends a JSON-RPC notification to the server without expecting a response.
 func (c *SSE) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	if c.closed.Load() {
+		return ErrTransportClosed
+	}
 	c.mu.RLock()
 	endpoint := c.endpoint
 	c.mu.RUnlock()
