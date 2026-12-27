@@ -76,6 +76,15 @@ const (
 	// https://modelcontextprotocol.io/specification/2024-11-05/server/tools/
 	MethodToolsCall MCPMethod = "tools/call"
 
+	// MethodSkillsList lists skills published by a server that declares the
+	// SEP-2640 skills extension (io.modelcontextprotocol/skills).
+	// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md
+	MethodSkillsList MCPMethod = "skills/list"
+
+	// MethodSkillsGet returns one skill entry by its SKILL.md resource URI.
+	// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md
+	MethodSkillsGet MCPMethod = "skills/get"
+
 	// MethodSetLogLevel configures the minimum log level for client
 	// https://modelcontextprotocol.io/specification/2025-03-26/server/utilities/logging
 	//
@@ -208,10 +217,10 @@ type JSONRPCMessage any
 // ProgressToken is used to associate progress notifications with the original request.
 type ProgressToken any
 
-// decodeProgressToken preserves integer tokens that cannot be represented
+// decodeProtocolToken preserves integer tokens that cannot be represented
 // exactly as a float64. Strings and small integers keep their existing
 // representations.
-func decodeProgressToken(data []byte) (ProgressToken, error) {
+func decodeProtocolToken(data []byte) (any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var value any
@@ -265,33 +274,13 @@ func (m *Meta) MarshalJSON() ([]byte, error) {
 }
 
 func (m *Meta) UnmarshalJSON(data []byte) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
+	fields, err := decodeMetadata(data, nil)
+	if err != nil {
 		return err
 	}
-	if fields == nil {
-		m.ProgressToken = nil
-		m.AdditionalFields = nil
-		return nil
-	}
-	additional := make(map[string]any, len(fields))
-	m.ProgressToken = nil
-	for name, raw := range fields {
-		if name == "progressToken" {
-			token, err := decodeProgressToken(raw)
-			if err != nil {
-				return err
-			}
-			m.ProgressToken = token
-			continue
-		}
-		var value any
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return err
-		}
-		additional[name] = value
-	}
-	m.AdditionalFields = additional
+	m.ProgressToken = fields["progressToken"]
+	delete(fields, "progressToken")
+	m.AdditionalFields = fields
 	return nil
 }
 
@@ -372,13 +361,13 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	m := make(map[string]any, len(fields))
 	for name, raw := range fields {
 		if name == "progressToken" {
-			if token, err := decodeProgressToken(raw); err == nil {
+			if token, err := decodeProtocolToken(raw); err == nil {
 				m[name] = token
 				continue
 			}
 		}
 		if name == "_meta" {
-			if meta, err := decodeNotificationMeta(raw); err == nil {
+			if meta, err := decodeMetadata(raw, nil); err == nil {
 				m[name] = meta
 				continue
 			}
@@ -401,7 +390,7 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	}
 
 	meta := make(map[string]any)
-	if v, ok := m["_meta"].(map[string]any); ok {
+	if v, ok := m["_meta"].(map[string]any); ok && v != nil {
 		meta = v
 	}
 	delete(m, "_meta")
@@ -411,17 +400,22 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// decodeNotificationMeta decodes notification metadata while preserving integer
-// progress tokens outside the float64 safe range.
-func decodeNotificationMeta(data []byte) (map[string]any, error) {
+// decodeMetadata preserves large integer progress tokens and subscription IDs
+// while retaining the usual JSON decoding for other metadata fields.
+func decodeMetadata(data []byte, meta map[string]any) (map[string]any, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return nil, err
 	}
-	meta := make(map[string]any, len(fields))
+	if fields == nil {
+		return nil, nil
+	}
+	if meta == nil {
+		meta = make(map[string]any, len(fields))
+	}
 	for name, raw := range fields {
-		if name == "progressToken" {
-			token, err := decodeProgressToken(raw)
+		if name == "progressToken" || name == MetaKeySubscriptionID {
+			token, err := decodeProtocolToken(raw)
 			if err != nil {
 				return nil, err
 			}
@@ -881,7 +875,7 @@ func (p *ProgressNotificationParams) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if aux.ProgressToken != nil {
-		token, err := decodeProgressToken(aux.ProgressToken)
+		token, err := decodeProtocolToken(aux.ProgressToken)
 		if err != nil {
 			return err
 		}
@@ -1456,6 +1450,8 @@ type ResourceLink struct {
 	// A pointer is used so that an explicit zero size remains distinguishable
 	// from an unset value.
 	Size *int64 `json:"size,omitempty"`
+	// Icons provides visual identifiers for the linked resource.
+	Icons []Icon `json:"icons,omitempty"`
 }
 
 func (ResourceLink) isContent() {}
